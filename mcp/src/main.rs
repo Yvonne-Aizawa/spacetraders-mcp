@@ -62,6 +62,15 @@ struct NegotiateContractParams {
     ship_symbol: String,
 }
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct ListSystemsParams {
+    /// Agent symbol (3-14 characters, will be uppercased)
+    symbol: String,
+    /// Page number (default 1). Each page returns up to 20 systems.
+    /// There are ~8,500 systems total.
+    #[serde(default)]
+    page: Option<i32>,
+}
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 struct GetShipyardParams {
     /// Agent symbol (3-14 characters, will be uppercased)
     symbol: String,
@@ -546,6 +555,64 @@ impl SpaceTradersServer {
                 )
             }
             Err(e) => format!("Failed to accept contract: {e}"),
+        }
+    }
+    /// List systems in the universe (paginated).
+    /// Returns up to 20 systems per page. Use the page parameter to browse.
+    #[tool(name = "list_systems")]
+    async fn list_systems(&self, params: Parameters<ListSystemsParams>) -> String {
+        let symbol = params.0.symbol.to_uppercase();
+        let page = params.0.page.unwrap_or(1);
+
+        let token = {
+            let db = self.db.lock().unwrap();
+            match db.query_row(
+                "SELECT token FROM agents WHERE symbol = ?1",
+                rusqlite::params![symbol],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(t) => t,
+                Err(_) => return format!("Error: agent '{symbol}' not found in database."),
+            }
+        };
+
+        let mut config = Configuration::default();
+        config.bearer_access_token = Some(token);
+
+        match systems_api::get_systems(&config, Some(page), Some(20)).await {
+            Ok(response) => {
+                let systems = &response.data;
+                let total = response.meta.total;
+                let mut out = format!(
+                    "Systems (page {}, showing {}, total {}):\n",
+                    page,
+                    systems.len(),
+                    total,
+                );
+                for s in systems {
+                    let faction_names: Vec<String> = s
+                        .factions
+                        .iter()
+                        .map(|f| format!("{:?}", f.symbol))
+                        .collect();
+                    out.push_str(&format!(
+                        "\n- {} [{:?}] ({}, {})\n  Sector: {} | Waypoints: {} | Factions: {}\n",
+                        s.symbol,
+                        s.r#type,
+                        s.x,
+                        s.y,
+                        s.sector_symbol,
+                        s.waypoints.len(),
+                        if faction_names.is_empty() {
+                            "none".to_string()
+                        } else {
+                            faction_names.join(", ")
+                        },
+                    ));
+                }
+                out
+            }
+            Err(e) => format!("Failed to fetch systems: {e}"),
         }
     }
     /// Search for waypoints in a system with optional filters.
