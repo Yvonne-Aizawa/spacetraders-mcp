@@ -8,7 +8,8 @@ use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use spacetraders::apis::{
-    accounts_api, configuration::Configuration, contracts_api, fleet_api, systems_api,
+    accounts_api, agents_api, configuration::Configuration, contracts_api, factions_api, fleet_api,
+    systems_api,
 };
 use spacetraders::models::{
     DeliverContractRequest, FactionSymbol, JettisonRequest, NavigateShipRequest,
@@ -37,6 +38,28 @@ struct AcceptContractParams {
     symbol: String,
     /// The contract ID to accept
     contract_id: String,
+}
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct GetMyAgentParams {
+    /// Agent symbol (3-14 characters, will be uppercased)
+    symbol: String,
+}
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct ListFactionsParams {
+    /// Agent symbol (3-14 characters, will be uppercased)
+    symbol: String,
+}
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct GetMyFactionsParams {
+    /// Agent symbol (3-14 characters, will be uppercased)
+    symbol: String,
+}
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct NegotiateContractParams {
+    /// Agent symbol (3-14 characters, will be uppercased)
+    symbol: String,
+    /// The ship symbol to use for negotiation (must be at a faction HQ)
+    ship_symbol: String,
 }
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 struct GetShipyardParams {
@@ -276,6 +299,206 @@ impl SpaceTradersServer {
                 out
             }
             Err(e) => format!("Failed to fetch contracts: {e}"),
+        }
+    }
+    /// Get the current agent's details including credits, headquarters, and ship count.
+    #[tool(name = "get_my_agent")]
+    async fn get_my_agent(&self, params: Parameters<GetMyAgentParams>) -> String {
+        let symbol = params.0.symbol.to_uppercase();
+
+        let token = {
+            let db = self.db.lock().unwrap();
+            match db.query_row(
+                "SELECT token FROM agents WHERE symbol = ?1",
+                rusqlite::params![symbol],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(t) => t,
+                Err(_) => return format!("Error: agent '{symbol}' not found in database."),
+            }
+        };
+
+        let mut config = Configuration::default();
+        config.bearer_access_token = Some(token);
+
+        match agents_api::get_my_agent(&config).await {
+            Ok(response) => {
+                let agent = &response.data;
+                format!(
+                    "Agent: {}\n\
+                     Credits: {}\n\
+                     Headquarters: {}\n\
+                     Starting faction: {}\n\
+                     Ships: {}",
+                    agent.symbol,
+                    agent.credits,
+                    agent.headquarters,
+                    agent.starting_faction,
+                    agent.ship_count,
+                )
+            }
+            Err(e) => format!("Failed to fetch agent: {e}"),
+        }
+    }
+    /// List all factions in the game with their details and traits.
+    #[tool(name = "list_factions")]
+    async fn list_factions(&self, params: Parameters<ListFactionsParams>) -> String {
+        let symbol = params.0.symbol.to_uppercase();
+
+        let token = {
+            let db = self.db.lock().unwrap();
+            match db.query_row(
+                "SELECT token FROM agents WHERE symbol = ?1",
+                rusqlite::params![symbol],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(t) => t,
+                Err(_) => return format!("Error: agent '{symbol}' not found in database."),
+            }
+        };
+
+        let mut config = Configuration::default();
+        config.bearer_access_token = Some(token);
+
+        let mut all_factions = Vec::new();
+        let mut page = 1;
+        let limit = 20;
+
+        loop {
+            match factions_api::get_factions(&config, Some(page), Some(limit)).await {
+                Ok(response) => {
+                    all_factions.extend(response.data);
+                    let total = response.meta.total;
+                    if (page * limit) >= total {
+                        break;
+                    }
+                    page += 1;
+                }
+                Err(e) => return format!("Failed to fetch factions: {e}"),
+            }
+        }
+
+        if all_factions.is_empty() {
+            return "No factions found.".to_string();
+        }
+
+        let mut out = format!("Factions ({}):\n", all_factions.len());
+        for f in &all_factions {
+            let trait_names: Vec<&str> = f.traits.iter().map(|t| t.name.as_str()).collect();
+            out.push_str(&format!(
+                "\n- {:?} ({})\n  {}\n  HQ: {}\n  Recruiting: {}\n  Traits: {}\n",
+                f.symbol,
+                f.name,
+                f.description,
+                f.headquarters.as_deref().unwrap_or("N/A"),
+                f.is_recruiting,
+                trait_names.join(", "),
+            ));
+        }
+        out
+    }
+    /// View your agent's reputation with each faction.
+    #[tool(name = "get_my_factions")]
+    async fn get_my_factions(&self, params: Parameters<GetMyFactionsParams>) -> String {
+        let symbol = params.0.symbol.to_uppercase();
+
+        let token = {
+            let db = self.db.lock().unwrap();
+            match db.query_row(
+                "SELECT token FROM agents WHERE symbol = ?1",
+                rusqlite::params![symbol],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(t) => t,
+                Err(_) => return format!("Error: agent '{symbol}' not found in database."),
+            }
+        };
+
+        let mut config = Configuration::default();
+        config.bearer_access_token = Some(token);
+
+        let mut all = Vec::new();
+        let mut page = 1;
+        let limit = 20;
+
+        loop {
+            match factions_api::get_my_factions(&config, Some(page), Some(limit)).await {
+                Ok(response) => {
+                    all.extend(response.data);
+                    let total = response.meta.total;
+                    if (page * limit) >= total {
+                        break;
+                    }
+                    page += 1;
+                }
+                Err(e) => return format!("Failed to fetch faction reputation: {e}"),
+            }
+        }
+
+        if all.is_empty() {
+            return format!("No faction reputation data for agent {symbol}.");
+        }
+
+        let mut out = format!("Faction reputation for {} ({}):\n", symbol, all.len());
+        for f in &all {
+            out.push_str(&format!("- {}: {}\n", f.symbol, f.reputation));
+        }
+        out
+    }
+    /// Negotiate a new contract using a ship at a faction headquarters.
+    /// The ship must be docked at a waypoint that is a faction HQ.
+    #[tool(name = "negotiate_contract")]
+    async fn negotiate_contract(&self, params: Parameters<NegotiateContractParams>) -> String {
+        let symbol = params.0.symbol.to_uppercase();
+        let ship_symbol = &params.0.ship_symbol;
+
+        let token = {
+            let db = self.db.lock().unwrap();
+            match db.query_row(
+                "SELECT token FROM agents WHERE symbol = ?1",
+                rusqlite::params![symbol],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(t) => t,
+                Err(_) => return format!("Error: agent '{symbol}' not found in database."),
+            }
+        };
+
+        let mut config = Configuration::default();
+        config.bearer_access_token = Some(token);
+
+        match contracts_api::negotiate_contract(&config, ship_symbol).await {
+            Ok(response) => {
+                let c = &response.data.contract;
+                let mut out = format!(
+                    "New contract negotiated!\n\
+                     Id: {}\n\
+                     Type: {:?}\n\
+                     Faction: {}\n\
+                     Deadline: {}\n\
+                     Payment: {} on accept, {} on fulfill",
+                    c.id,
+                    c.r#type,
+                    c.faction_symbol,
+                    c.terms.deadline,
+                    c.terms.payment.on_accepted,
+                    c.terms.payment.on_fulfilled,
+                );
+                if let Some(deliver) = &c.terms.deliver {
+                    out.push_str("\nDelivery requirements:");
+                    for d in deliver {
+                        out.push_str(&format!(
+                            "\n  {} {}/{} to {}",
+                            d.trade_symbol,
+                            d.units_fulfilled,
+                            d.units_required,
+                            d.destination_symbol,
+                        ));
+                    }
+                }
+                out
+            }
+            Err(e) => format!("Failed to negotiate contract: {e}"),
         }
     }
     /// Accept a contract for a registered agent.
