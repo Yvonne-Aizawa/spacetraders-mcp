@@ -184,6 +184,20 @@ struct SellCargoParams {
     units: i32,
 }
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct CreateSurveyParams {
+    /// Agent symbol (3-14 characters, will be uppercased)
+    symbol: String,
+    /// The symbol of the ship to survey with (must have a surveyor mount)
+    ship_symbol: String,
+}
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct SiphonResourcesParams {
+    /// Agent symbol (3-14 characters, will be uppercased)
+    symbol: String,
+    /// The symbol of the ship to siphon with (must have a siphon mount and gas processor module)
+    ship_symbol: String,
+}
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 struct GetMarketParams {
     /// Agent symbol (3-14 characters, will be uppercased)
     symbol: String,
@@ -1011,6 +1025,120 @@ impl SpaceTradersServer {
                 out
             }
             Err(e) => format!("Failed to extract resources: {e}"),
+        }
+    }
+    /// Survey a waypoint to discover extraction deposits.
+    /// The ship must be in orbit at an extractable waypoint and have a surveyor mount.
+    /// Surveys expire after a time and can be used with extract_resources_with_survey for better yields.
+    #[tool(name = "create_survey")]
+    async fn create_survey(&self, params: Parameters<CreateSurveyParams>) -> String {
+        let symbol = params.0.symbol.to_uppercase();
+        let ship_symbol = &params.0.ship_symbol;
+
+        let token = {
+            let db = self.db.lock().unwrap();
+            match db.query_row(
+                "SELECT token FROM agents WHERE symbol = ?1",
+                rusqlite::params![symbol],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(t) => t,
+                Err(_) => return format!("Error: agent '{symbol}' not found in database."),
+            }
+        };
+
+        let mut config = Configuration::default();
+        config.bearer_access_token = Some(token);
+
+        match fleet_api::create_survey(&config, ship_symbol).await {
+            Ok(response) => {
+                let data = &response.data;
+                let cooldown = &data.cooldown;
+                let mut out = format!(
+                    "Survey complete!\nCooldown: {}s (expires: {})\nSurveys ({}):\n",
+                    cooldown.remaining_seconds,
+                    cooldown.expiration.as_deref().unwrap_or("N/A"),
+                    data.surveys.len(),
+                );
+                for survey in &data.surveys {
+                    let deposits: Vec<String> = survey
+                        .deposits
+                        .iter()
+                        .map(|d| format!("{}", d.symbol))
+                        .collect();
+                    out.push_str(&format!(
+                        "\n- Signature: {}\n  Waypoint: {}\n  Size: {:?}\n  Expires: {}\n  Deposits: {}\n",
+                        survey.signature,
+                        survey.symbol,
+                        survey.size,
+                        survey.expiration,
+                        deposits.join(", "),
+                    ));
+                }
+                out
+            }
+            Err(e) => format!("Failed to create survey: {e}"),
+        }
+    }
+    /// Siphon resources from a gas giant or similar waypoint.
+    /// The ship must be in orbit and have a siphon mount and gas processor module.
+    /// Triggers a cooldown after siphoning.
+    #[tool(name = "siphon_resources")]
+    async fn siphon_resources(&self, params: Parameters<SiphonResourcesParams>) -> String {
+        let symbol = params.0.symbol.to_uppercase();
+        let ship_symbol = &params.0.ship_symbol;
+
+        let token = {
+            let db = self.db.lock().unwrap();
+            match db.query_row(
+                "SELECT token FROM agents WHERE symbol = ?1",
+                rusqlite::params![symbol],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(t) => t,
+                Err(_) => return format!("Error: agent '{symbol}' not found in database."),
+            }
+        };
+
+        let mut config = Configuration::default();
+        config.bearer_access_token = Some(token);
+
+        match fleet_api::siphon_resources(&config, ship_symbol).await {
+            Ok(response) => {
+                let data = &response.data;
+                let siphon = &data.siphon;
+                let cooldown = &data.cooldown;
+                let cargo = &data.cargo;
+                let mut out = format!(
+                    "Siphon successful!\n\
+                     Yield: {} x{}\n\
+                     Cooldown: {}s (expires: {})\n\
+                     Cargo: {}/{}",
+                    siphon.r#yield.symbol,
+                    siphon.r#yield.units,
+                    cooldown.remaining_seconds,
+                    cooldown.expiration.as_deref().unwrap_or("N/A"),
+                    cargo.units,
+                    cargo.capacity,
+                );
+                if !cargo.inventory.is_empty() {
+                    out.push_str("\nInventory:");
+                    for item in &cargo.inventory {
+                        out.push_str(&format!("\n  {} x{}", item.symbol, item.units));
+                    }
+                }
+                if !data.events.is_empty() {
+                    out.push_str("\nEvents:");
+                    for event in &data.events {
+                        out.push_str(&format!(
+                            "\n- {:?}: {} ({:?})",
+                            event.symbol, event.description, event.component
+                        ));
+                    }
+                }
+                out
+            }
+            Err(e) => format!("Failed to siphon resources: {e}"),
         }
     }
     /// View a ship's cargo hold contents.
