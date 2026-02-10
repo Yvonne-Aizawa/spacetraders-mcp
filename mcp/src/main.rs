@@ -11,8 +11,8 @@ use spacetraders::apis::{
     accounts_api, configuration::Configuration, contracts_api, fleet_api, systems_api,
 };
 use spacetraders::models::{
-    FactionSymbol, JettisonRequest, NavigateShipRequest, PurchaseShipRequest, RegisterRequest,
-    ShipType, TradeSymbol,
+    DeliverContractRequest, FactionSymbol, JettisonRequest, NavigateShipRequest,
+    PurchaseShipRequest, RegisterRequest, SellCargoRequest, ShipType, TradeSymbol,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -119,6 +119,46 @@ struct JettisonParams {
     trade_symbol: String,
     /// The number of units to jettison
     units: i32,
+}
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct DeliverContractParams {
+    /// Agent symbol (3-14 characters, will be uppercased)
+    symbol: String,
+    /// The contract ID to deliver goods to
+    contract_id: String,
+    /// The symbol of the ship delivering the goods (must be at the delivery destination)
+    ship_symbol: String,
+    /// The trade good symbol to deliver (e.g. "IRON_ORE")
+    trade_symbol: String,
+    /// The number of units to deliver
+    units: i32,
+}
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct FulfillContractParams {
+    /// Agent symbol (3-14 characters, will be uppercased)
+    symbol: String,
+    /// The contract ID to fulfill
+    contract_id: String,
+}
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct SellCargoParams {
+    /// Agent symbol (3-14 characters, will be uppercased)
+    symbol: String,
+    /// The symbol of the ship to sell cargo from (e.g. "AGENT-1")
+    ship_symbol: String,
+    /// The trade good symbol to sell (e.g. "IRON_ORE", "COPPER_ORE")
+    trade_symbol: String,
+    /// The number of units to sell
+    units: i32,
+}
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+struct GetMarketParams {
+    /// Agent symbol (3-14 characters, will be uppercased)
+    symbol: String,
+    /// The system symbol (e.g. "X1-DF55")
+    system_symbol: String,
+    /// The waypoint symbol of the market (e.g. "X1-DF55-20250Z")
+    waypoint_symbol: String,
 }
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 struct SearchAsteroidsParams {
@@ -779,6 +819,255 @@ impl SpaceTradersServer {
                 out
             }
             Err(e) => format!("Failed to jettison cargo: {e}"),
+        }
+    }
+    /// View market data at a waypoint.
+    /// Shows imports, exports, exchange goods, and (if a ship is present) detailed
+    /// trade goods with buy/sell prices, supply levels, and trade volumes.
+    #[tool(name = "get_market")]
+    async fn get_market(&self, params: Parameters<GetMarketParams>) -> String {
+        let symbol = params.0.symbol.to_uppercase();
+        let system_symbol = &params.0.system_symbol;
+        let waypoint_symbol = &params.0.waypoint_symbol;
+
+        let token = {
+            let db = self.db.lock().unwrap();
+            match db.query_row(
+                "SELECT token FROM agents WHERE symbol = ?1",
+                rusqlite::params![symbol],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(t) => t,
+                Err(_) => return format!("Error: agent '{symbol}' not found in database."),
+            }
+        };
+
+        let mut config = Configuration::default();
+        config.bearer_access_token = Some(token);
+
+        match systems_api::get_market(&config, system_symbol, waypoint_symbol).await {
+            Ok(response) => {
+                let market = &response.data;
+                let mut out = format!("Market at {}:\n", market.symbol);
+
+                if !market.exports.is_empty() {
+                    out.push_str("\nExports:\n");
+                    for g in &market.exports {
+                        out.push_str(&format!("- {} ({})\n", g.symbol, g.name));
+                    }
+                }
+                if !market.imports.is_empty() {
+                    out.push_str("\nImports:\n");
+                    for g in &market.imports {
+                        out.push_str(&format!("- {} ({})\n", g.symbol, g.name));
+                    }
+                }
+                if !market.exchange.is_empty() {
+                    out.push_str("\nExchange:\n");
+                    for g in &market.exchange {
+                        out.push_str(&format!("- {} ({})\n", g.symbol, g.name));
+                    }
+                }
+
+                if let Some(trade_goods) = &market.trade_goods {
+                    out.push_str(&format!("\nTrade goods ({}):\n", trade_goods.len()));
+                    for tg in trade_goods {
+                        out.push_str(&format!(
+                            "\n- {} ({:?})\n  Buy: {} | Sell: {}\n  Supply: {:?}",
+                            tg.symbol, tg.r#type, tg.purchase_price, tg.sell_price, tg.supply,
+                        ));
+                        if let Some(activity) = &tg.activity {
+                            out.push_str(&format!(" | Activity: {:?}", activity));
+                        }
+                        out.push_str(&format!("\n  Trade volume: {}\n", tg.trade_volume));
+                    }
+                } else {
+                    out.push_str(
+                        "\nNote: Detailed trade data (prices, supply) hidden. Send a ship to this waypoint to see them.\n",
+                    );
+                }
+
+                if let Some(transactions) = &market.transactions {
+                    if !transactions.is_empty() {
+                        out.push_str(&format!(
+                            "\nRecent transactions ({}):\n",
+                            transactions.len()
+                        ));
+                        for tx in transactions.iter().take(10) {
+                            out.push_str(&format!(
+                                "- {} {:?} {} x{} for {} credits ({} per unit)\n",
+                                tx.ship_symbol,
+                                tx.r#type,
+                                tx.trade_symbol,
+                                tx.units,
+                                tx.total_price,
+                                tx.price_per_unit,
+                            ));
+                        }
+                    }
+                }
+
+                out
+            }
+            Err(e) => format!("Failed to fetch market: {e}"),
+        }
+    }
+    /// Sell cargo from a ship at the local market.
+    /// The ship must be docked at a waypoint with a marketplace that accepts the good.
+    #[tool(name = "sell_cargo")]
+    async fn sell_cargo(&self, params: Parameters<SellCargoParams>) -> String {
+        let symbol = params.0.symbol.to_uppercase();
+        let ship_symbol = &params.0.ship_symbol;
+        let trade_symbol_str = params.0.trade_symbol.to_uppercase();
+        let units = params.0.units;
+
+        let token = {
+            let db = self.db.lock().unwrap();
+            match db.query_row(
+                "SELECT token FROM agents WHERE symbol = ?1",
+                rusqlite::params![symbol],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(t) => t,
+                Err(_) => return format!("Error: agent '{symbol}' not found in database."),
+            }
+        };
+
+        let trade_symbol: TradeSymbol =
+            match serde_json::from_value(serde_json::json!(trade_symbol_str)) {
+                Ok(t) => t,
+                Err(_) => return format!("Error: unknown trade symbol '{trade_symbol_str}'."),
+            };
+
+        let mut config = Configuration::default();
+        config.bearer_access_token = Some(token);
+
+        let request = SellCargoRequest {
+            symbol: trade_symbol,
+            units,
+        };
+
+        match fleet_api::sell_cargo(&config, ship_symbol, request).await {
+            Ok(response) => {
+                let data = &response.data;
+                let tx = &data.transaction;
+                let cargo = &data.cargo;
+                format!(
+                    "Sold {} x{} for {} credits ({} per unit).\n\
+                     Agent credits: {}\n\
+                     Cargo: {}/{}",
+                    tx.trade_symbol,
+                    tx.units,
+                    tx.total_price,
+                    tx.price_per_unit,
+                    data.agent.credits,
+                    cargo.units,
+                    cargo.capacity,
+                )
+            }
+            Err(e) => format!("Failed to sell cargo: {e}"),
+        }
+    }
+    /// Deliver cargo to fulfill a contract.
+    /// The ship must be at the contract's delivery destination and have the required goods in cargo.
+    #[tool(name = "deliver_contract")]
+    async fn deliver_contract(&self, params: Parameters<DeliverContractParams>) -> String {
+        let symbol = params.0.symbol.to_uppercase();
+        let contract_id = &params.0.contract_id;
+        let ship_symbol = params.0.ship_symbol;
+        let trade_symbol = params.0.trade_symbol.to_uppercase();
+        let units = params.0.units;
+
+        let token = {
+            let db = self.db.lock().unwrap();
+            match db.query_row(
+                "SELECT token FROM agents WHERE symbol = ?1",
+                rusqlite::params![symbol],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(t) => t,
+                Err(_) => return format!("Error: agent '{symbol}' not found in database."),
+            }
+        };
+
+        let mut config = Configuration::default();
+        config.bearer_access_token = Some(token);
+
+        let request = DeliverContractRequest {
+            ship_symbol,
+            trade_symbol,
+            units,
+        };
+
+        match contracts_api::deliver_contract(&config, contract_id, request).await {
+            Ok(response) => {
+                let data = &response.data;
+                let c = &data.contract;
+                let cargo = &data.cargo;
+                let mut out = format!(
+                    "Delivery successful!\n\
+                     Contract: {} ({:?})\n\
+                     Cargo: {}/{}",
+                    c.id, c.r#type, cargo.units, cargo.capacity,
+                );
+                if let Some(deliver) = &c.terms.deliver {
+                    out.push_str("\nDelivery progress:");
+                    for d in deliver {
+                        out.push_str(&format!(
+                            "\n  {} {}/{} to {}",
+                            d.trade_symbol,
+                            d.units_fulfilled,
+                            d.units_required,
+                            d.destination_symbol,
+                        ));
+                    }
+                }
+                out
+            }
+            Err(e) => format!("Failed to deliver contract: {e}"),
+        }
+    }
+    /// Fulfill a completed contract to receive payment.
+    /// All delivery requirements must be met before fulfilling.
+    #[tool(name = "fulfill_contract")]
+    async fn fulfill_contract(&self, params: Parameters<FulfillContractParams>) -> String {
+        let symbol = params.0.symbol.to_uppercase();
+        let contract_id = &params.0.contract_id;
+
+        let token = {
+            let db = self.db.lock().unwrap();
+            match db.query_row(
+                "SELECT token FROM agents WHERE symbol = ?1",
+                rusqlite::params![symbol],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(t) => t,
+                Err(_) => return format!("Error: agent '{symbol}' not found in database."),
+            }
+        };
+
+        let mut config = Configuration::default();
+        config.bearer_access_token = Some(token);
+
+        match contracts_api::fulfill_contract(&config, contract_id).await {
+            Ok(response) => {
+                let data = &response.data;
+                let c = &data.contract;
+                let agent = &data.agent;
+                format!(
+                    "Contract {} fulfilled!\n\
+                     Type: {:?}\n\
+                     Agent: {} (credits: {})\n\
+                     Payment: {} on accept, {} on fulfill",
+                    c.id,
+                    c.r#type,
+                    agent.symbol,
+                    agent.credits,
+                    c.terms.payment.on_accepted,
+                    c.terms.payment.on_fulfilled,
+                )
+            }
+            Err(e) => format!("Failed to fulfill contract: {e}"),
         }
     }
     /// Search for asteroids in a system.
