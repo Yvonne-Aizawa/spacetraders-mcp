@@ -5,7 +5,8 @@
       "mcp__acp__Edit",
       "mcp__acp__Write",
       "WebFetch(domain:github.com)",
-      "WebFetch(domain:raw.githubusercontent.com)"
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "WebFetch(domain:spacetraders.io)"
     ]
   }
 }

@@ -1,0 +1,8 @@
+{
+  "tools": {
+    "mode": "deny",
+    "list": [
+      "register_account"
+    ]
+  }
+}

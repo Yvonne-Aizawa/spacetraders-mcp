@@ -19,7 +19,7 @@ cargo run
 ./build.sh
 ```
 
-There are no tests or linter configured.
+There are no tests or linter configured. Rust edition is 2024.
 
 ## Architecture
 
@@ -38,8 +38,10 @@ There are no tests or linter configured.
 
 **Data flow:**
 - `.env` at project root contains `TOKEN` (account-level bearer token for registration)
-- Agent tokens returned from registration are stored in `spacetraders.db` (SQLite)
+- `DATABASE_PATH` env var (defaults to `spacetraders.db`) configures the SQLite database path
+- Agent tokens returned from registration are stored in SQLite (`agents` table: `symbol`, `token`)
 - Per-agent API calls look up the agent's token from the database
+- Every tool that requires authentication takes a `symbol` param, looks up the token, and builds a `Configuration` with `bearer_access_token`
 
 **Generated client (`out/rust/`):**
 - `src/apis/` — API modules: `accounts_api`, `agents_api`, `contracts_api`, `data_api`, `factions_api`, `fleet_api`, `global_api`, `systems_api`
@@ -47,3 +49,12 @@ There are no tests or linter configured.
 - All API functions are async, take a `&Configuration` and return `Result<ResponseModel, Error<ErrorType>>`
 - `Configuration::default()` points to `https://api.spacetraders.io/v2`; set `bearer_access_token` for authenticated endpoints
 - Generated models derive `Serialize`/`Deserialize` but not `JsonSchema`, so MCP tool parameter structs must be defined separately in `main.rs`
+
+## Adding a New Tool
+
+Each tool follows a consistent pattern in `mcp/src/main.rs`:
+1. Define a parameter struct at the top of the file with `#[derive(Debug, Deserialize, Serialize, JsonSchema)]` — include a `symbol: String` field for agent auth, plus any tool-specific fields with doc comments (these become the tool's schema descriptions)
+2. Add a method to the `#[rmcp::tool_router] impl SpaceTradersServer` block with `#[tool(name = "tool_name")]` — the method's doc comment becomes the tool description
+3. Inside the method: uppercase `symbol`, look up token from SQLite, build `Configuration`, call the generated API function, format the response as a human-readable `String`
+4. For enum-like string params (e.g. `TradeSymbol`, `ShipType`, `FlightMode`), parse with `serde_json::from_value(serde_json::json!(str))` to convert from the user's string input to the generated enum type
+5. For paginated endpoints, loop with `page` increments until `(page * limit) >= total`
